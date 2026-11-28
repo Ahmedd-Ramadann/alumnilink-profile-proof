@@ -47,6 +47,54 @@ async function replaceSkills(db, profileId, names) {
 function createStore(db) {
   return {
     findProfile: (userId) => readProfile(db, userId),
+    async listConnections(userId) {
+      const { rows } = await db.query(
+        `SELECT u.name
+        FROM (
+          SELECT r.student_user_id AS id
+          FROM contact_requests r
+          JOIN alumni_profiles p ON p.id=r.alumni_profile_id
+          WHERE p.user_id=$1 AND r.status='accepted'
+          UNION
+          SELECT p.user_id AS id
+          FROM contact_requests r
+          JOIN alumni_profiles p ON p.id=r.alumni_profile_id
+          WHERE r.student_user_id=$1 AND r.status='accepted'
+        ) connections
+        JOIN users u ON u.id=connections.id
+        WHERE u.id<>$1 AND u.account_status='active'
+        ORDER BY u.name, u.id`,
+        [userId],
+      );
+      return rows.map(({ name }) => name);
+    },
+    async getPhotoAudience(userId) {
+      const { rows } = await db.query(
+        "SELECT photo_audience FROM alumni_profiles WHERE user_id=$1",
+        [userId],
+      );
+      return rows[0]?.photo_audience;
+    },
+    async setPhotoAudience(userId, audience) {
+      const { rows } = await db.query(
+        "UPDATE alumni_profiles SET photo_audience=$2 WHERE user_id=$1 RETURNING photo_audience",
+        [userId, audience],
+      );
+      return rows[0]?.photo_audience;
+    },
+    async findDirectoryPhotoIds(profileIds, role) {
+      const { rows } = await db.query(
+        `SELECT p.id FROM alumni_profiles p
+        JOIN users u ON u.id=p.user_id
+        WHERE p.id=ANY($1::uuid[]) AND p.is_active
+          AND u.role='alumni' AND u.account_status='active'
+          AND (p.photo_audience='directory'
+            OR (p.photo_audience='alumni' AND $2='alumni')
+            OR (p.photo_audience='students' AND $2='student'))`,
+        [profileIds, role],
+      );
+      return rows.map(({ id }) => id);
+    },
     saveProfile(userId, changes, create = false) {
       return db.transaction(async (tx) => {
         let profileId;
@@ -167,7 +215,8 @@ function createStore(db) {
         JOIN users sender ON sender.id=r.student_user_id
         JOIN users recipient ON recipient.id=p.user_id
         WHERE p.id=$1 AND r.id=$2 AND r.student_user_id=$3 AND r.status='accepted' AND p.is_active
-        AND sender.role='student' AND sender.account_status='active'
+        AND sender.role IN ('student','alumni') AND sender.account_status='active'
+        AND sender.id <> recipient.id
         AND recipient.role='alumni' AND recipient.account_status='active'`,
         [profileId, requestId, senderId],
       );

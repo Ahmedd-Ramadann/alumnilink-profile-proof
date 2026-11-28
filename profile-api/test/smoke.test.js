@@ -5,6 +5,8 @@ const { readFile } = require("node:fs/promises");
 const path = require("node:path");
 const { once } = require("node:events");
 const express = require("express");
+const sharp = require("sharp");
+const { MAX_PHOTO_BYTES } = require("../services/photoStore");
 const { signToken } = require("../../shared/auth");
 const { PGlite } = require("@electric-sql/pglite");
 const { createApp } = require("../app");
@@ -33,7 +35,9 @@ test("Profile and Privacy with real SQL and HTTP teammate test doubles", async (
     other: randomUUID(),
     student: randomUUID(),
     stranger: randomUUID(),
+    admin: randomUUID(),
   };
+  const roleFor = (name) => ({ student: "student", stranger: "student", admin: "admin" })[name] ?? "alumni";
   for (const [name, id] of Object.entries(userIds)) {
     await db.query(
       `INSERT INTO users(id,name,email,password_hash,role,account_status)
@@ -42,7 +46,7 @@ test("Profile and Privacy with real SQL and HTTP teammate test doubles", async (
         id,
         name,
         name + "@example.test",
-        ["student", "stranger"].includes(name) ? "student" : "alumni",
+        roleFor(name),
       ],
     );
   }
@@ -82,14 +86,20 @@ test("Profile and Privacy with real SQL and HTTP teammate test doubles", async (
   const base = await serve(teammate, t);
   const token = (name) => signToken({
     sub: userIds[name],
-    role: ["student", "stranger"].includes(name) ? "student" : "alumni",
+    role: roleFor(name),
   });
   const tokens = Object.fromEntries(
     Object.keys(userIds).map((name) => [name, token(name)]),
   );
   const logs = [];
+  const photos = new Map();
   const app = createApp({
     store: createStore(db),
+    photos: {
+      read: async (id) => photos.get(id),
+      save: async (id, photo) => photos.set(id, photo),
+      remove: async (id) => photos.delete(id),
+    },
     identity: createServiceClient({
       baseUrl: base,
       serviceKey: secret,
@@ -220,6 +230,119 @@ test("Profile and Privacy with real SQL and HTTP teammate test doubles", async (
       "Original",
     );
   });
+  await t.test("photo upload, validation, replacement, and owner-only access", async () => {
+    const route = "/api/profiles/me/photo";
+    const requestPhoto = (method = "GET", who = "alumni", body, type, suffix = "") =>
+      fetch(url + route + suffix, {
+        method,
+        headers: {
+          ...(who && { Authorization: "Bearer " + tokens[who] }),
+          ...(type && { "Content-Type": type }),
+        },
+        body,
+      });
+
+    assert.equal((await requestPhoto("GET", null)).status, 401);
+    assert.equal((await requestPhoto("GET", "student")).status, 403);
+    assert.equal((await requestPhoto("GET", "other")).status, 404);
+    assert.equal((await requestPhoto()).status, 204);
+
+    const png = await sharp({
+      create: { width: 960, height: 720, channels: 3, background: "red" },
+    }).png().withMetadata().toBuffer();
+    const jpeg = await sharp({
+      create: { width: 60, height: 40, channels: 3, background: "blue" },
+    }).jpeg().toBuffer();
+
+    const initial = await requestPhoto("PUT", "alumni", png, "image/png");
+    assert.equal(initial.status, 200);
+    assert.equal(initial.headers.get("content-type"), "image/webp");
+    assert.equal(initial.headers.get("cache-control"), "no-store");
+    const initialBytes = Buffer.from(await initial.arrayBuffer());
+    const metadata = await sharp(initialBytes).metadata();
+    assert.deepEqual([metadata.format, metadata.width, metadata.height], ["webp", 512, 512]);
+    assert.equal(metadata.exif, undefined);
+
+    assert.equal((await requestPhoto("PUT", "alumni", jpeg, "image/png")).status, 400);
+    assert.equal((await requestPhoto("PUT", "alumni", png, "image/svg+xml")).status, 415);
+    const oversized = await requestPhoto("PUT", "alumni", Buffer.alloc(MAX_PHOTO_BYTES + 1), "image/png");
+    assert.equal(oversized.status, 413);
+    assert.equal((await oversized.json()).error.code, "PHOTO_TOO_LARGE");
+    assert.deepEqual(Buffer.from(await (await requestPhoto()).arrayBuffer()), initialBytes);
+
+    const alternate = await createStore(db).saveProfile(userIds.other, { graduationYear: 2022 }, true);
+    assert.equal((await requestPhoto("GET", "other", undefined, undefined, "?profileId=" + profileId)).status, 204);
+    assert.equal((await requestPhoto("DELETE", "other", undefined, undefined, "?profileId=" + profileId)).status, 204);
+    assert.equal(photos.has(alternate.id), false);
+    assert.deepEqual(photos.get(profileId), initialBytes);
+
+    const replacement = await requestPhoto("PUT", "alumni", jpeg, "image/jpeg");
+    assert.equal(replacement.status, 200);
+    const replacementBytes = Buffer.from(await replacement.arrayBuffer());
+    assert.notDeepEqual(replacementBytes, initialBytes);
+    const smallPhoto = await sharp(replacementBytes).metadata();
+    assert.ok(smallPhoto.width <= 60 && smallPhoto.height <= 40);
+    assert.deepEqual(Buffer.from(await (await requestPhoto()).arrayBuffer()), replacementBytes);
+
+    assert.equal((await requestPhoto("DELETE")).status, 204);
+    assert.equal((await requestPhoto("DELETE")).status, 204);
+    assert.equal((await requestPhoto()).status, 204);
+  });
+
+  await t.test("directory photos honor audience, ownership, and current account state", async () => {
+    const audiencePath = "/api/profiles/me/photo/audience";
+    const list = (who, ids = profileId) =>
+      api("/api/profiles/directory/photos?ids=" + ids, "GET", null, who);
+    const set = (audience, who = "alumni") =>
+      api(audiencePath, "PATCH", { audience }, who);
+    const sample = await sharp({
+      create: { width: 512, height: 512, channels: 3, background: "red" },
+    }).webp().toBuffer();
+    photos.set(profileId, sample);
+    const compressed = await sharp(sample).resize(256, 256).webp({ quality: 82 }).toBuffer();
+    const allowedPhoto = { [profileId]: compressed.toString("base64") };
+
+    assert.deepEqual((await api(audiencePath)).body, { audience: "private" });
+    assert.equal((await list(null)).status, 401);
+    assert.equal((await list("student", "invalid")).status, 400);
+    assert.equal((await set("public")).status, 400);
+    assert.equal((await set("directory", "student")).status, 403);
+    assert.deepEqual((await list("other")).body.photos, {});
+    assert.deepEqual((await list("student")).body.photos, {});
+
+    assert.deepEqual((await set("students")).body, { audience: "students" });
+    assert.deepEqual((await list("student")).body.photos, allowedPhoto);
+    assert.deepEqual((await list("other")).body.photos, {});
+    assert.deepEqual((await list("admin")).body.photos, {});
+    await set("directory", "other");
+    assert.deepEqual((await api(audiencePath)).body, { audience: "students" });
+
+    await set("alumni");
+    assert.deepEqual((await list("student")).body.photos, {});
+    assert.deepEqual((await list("other")).body.photos, allowedPhoto);
+    assert.deepEqual((await list("admin")).body.photos, {});
+
+    await set("directory");
+    for (const viewer of ["student", "other", "admin"]) {
+      assert.deepEqual((await list(viewer)).body.photos, allowedPhoto);
+    }
+    await db.query("UPDATE users SET account_status='suspended' WHERE id=$1", [userIds.student]);
+    assert.equal((await list("student")).status, 403);
+    await db.query("UPDATE users SET account_status='active' WHERE id=$1", [userIds.student]);
+    await api("/api/profiles/me/status", "PATCH", { isActive: false });
+    assert.deepEqual((await list("other")).body.photos, {});
+    await api("/api/profiles/me/status", "PATCH", { isActive: true });
+    await db.query("UPDATE users SET account_status='suspended' WHERE id=$1", [userIds.alumni]);
+    assert.deepEqual((await list("other")).body.photos, {});
+    await db.query("UPDATE users SET account_status='active' WHERE id=$1", [userIds.alumni]);
+
+    await set("private");
+    assert.deepEqual((await list("student")).body.photos, {});
+    assert.deepEqual((await list("admin")).body.photos, {});
+    assert.deepEqual(photos.get(profileId), sample);
+    photos.delete(profileId);
+  });
+
   await t.test(
     "privacy choices default hidden and updates remain owner-scoped",
     async () => {
@@ -343,6 +466,62 @@ test("Profile and Privacy with real SQL and HTTP teammate test doubles", async (
       );
     },
   );
+  await t.test("connections only list the owner's accepted contacts once per account", async () => {
+    const alternate = await createStore(db).findProfile(userIds.other);
+    for (const [sender, target, status] of [
+      [userIds.other, profileId, "accepted"],
+      [userIds.alumni, alternate.id, "accepted"],
+      [userIds.stranger, profileId, "pending"],
+      [userIds.stranger, profileId, "declined"],
+      [userIds.stranger, alternate.id, "accepted"],
+    ]) {
+      await db.query(
+        "INSERT INTO contact_requests(id,student_user_id,alumni_profile_id,status) VALUES($1,$2,$3,$4)",
+        [randomUUID(), sender, target, status],
+      );
+    }
+
+    const route = "/api/profiles/me/connections";
+    assert.deepEqual(await api(route), {
+      status: 200,
+      body: { connections: ["other", "student"] },
+    });
+    assert.deepEqual(await api(route, "GET", null, "other"), {
+      status: 200,
+      body: { connections: ["alumni", "stranger"] },
+    });
+    assert.equal((await api(route, "GET", null, null)).status, 401);
+    assert.equal((await api(route, "GET", null, "student")).status, 403);
+  });
+  await t.test("an Alumni sender can reveal accepted contact details for another Alum", async () => {
+    const requestId = randomUUID();
+    await db.query(
+      "INSERT INTO contact_requests(id,student_user_id,alumni_profile_id) VALUES($1,$2,$3)",
+      [requestId, userIds.other, profileId],
+    );
+    assert.equal((await contact("other", profileId, requestId)).status, 403);
+
+    await db.query("UPDATE contact_requests SET status='accepted' WHERE id=$1", [
+      requestId,
+    ]);
+    const result = await contact("other", profileId, requestId);
+    assert.equal(result.status, 200);
+    assert.deepEqual(result.body, { profileId, contactEmail: "alumni@example.test" });
+    assert.equal((await contact("alumni", profileId, requestId)).status, 403);
+    assert.equal((await contact("student", profileId, requestId)).status, 403);
+
+    const selfRequestId = randomUUID();
+    await db.query(
+      "INSERT INTO contact_requests(id,student_user_id,alumni_profile_id,status) VALUES($1,$2,$3,'accepted')",
+      [selfRequestId, userIds.alumni, profileId],
+    );
+    assert.equal((await contact("alumni", profileId, selfRequestId)).status, 403);
+
+    await db.query("UPDATE users SET account_status='suspended' WHERE id=$1", [
+      userIds.other,
+    ]);
+    assert.equal((await contact("other", profileId, requestId)).status, 403);
+  });
   await t.test(
     "deactivation and current account suspension block contact",
     async () => {
@@ -430,6 +609,17 @@ test("legacy array skills migrate once and preserve existing profile data", asyn
   } finally {
     await db.close();
   }
+});
+
+test("Express deployment entry serves health and keeps profile routes protected", async (t) => {
+  const app = require("../app");
+  const url = await serve(app, t);
+  const health = await fetch(url + "/api/health");
+  assert.equal(health.status, 200);
+  assert.deepEqual(await health.json(), { service: "profile-and-privacy", status: "ok" });
+  const protectedProfile = await fetch(url + "/api/profiles/me");
+  assert.equal(protectedProfile.status, 401);
+  assert.equal((await protectedProfile.json()).error.code, "AUTH_REQUIRED");
 });
 
 test("Lambda retains JSON parsing and body limits", async () => {
